@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Music remote</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef1f6,#171a2b);--ink:light-dark(#1c2040,#e8eaf6);--accent:light-dark(#3538cd,#a5a8ff);--line:light-dark(#c5cade,#383d5c)}
+body{margin:0 auto;max-width:44rem;padding:1.25rem;background:var(--bg);color:var(--ink);font:1rem/1.45 "Avenir Next",system-ui,sans-serif}
+h1{font-size:2.5rem;letter-spacing:-.03em;margin:.5rem 0 1rem}
+input,button{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:4px;padding:.55rem .75rem}
+input{width:100%;box-sizing:border-box;margin-bottom:.5rem}
+button{cursor:pointer}
+[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+a{color:var(--accent)}
+ul{list-style:none;padding:0}
+li{display:flex;gap:1rem;justify-content:space-between;align-items:center;padding:.75rem 0;border-bottom:1px solid var(--line)}
+small{display:block;opacity:.75}
+#status{position:fixed;bottom:1rem;left:1rem;right:1rem;margin:0 auto;width:fit-content;padding:.5rem .9rem;background:var(--ink);color:var(--bg);border-radius:6px}
+#status:empty{padding:0}
+[role=progressbar]{width:1.5rem;height:1.5rem;flex:none;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+@media (prefers-reduced-motion:reduce){[role=progressbar]{animation-duration:3s}}
+dialog{background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px}
+img{width:64px;height:64px;flex:none;object-fit:cover;background:var(--line);border-radius:2px}
+li div{flex:1;min-width:0}
+</style>
+<h1>Music remote</h1>
+<input id="token" type="password" placeholder="Server token" aria-label="Server token">
+<form id="form">
+  <input id="q" type="search" placeholder="Song, album or artist" aria-label="Search">
+  <button name="mode" value="search" aria-pressed="true">Store songs</button>
+  <button name="mode" value="albums" aria-pressed="false">Store albums</button>
+  <h2>Library</h2>
+  <button name="mode" value="songs" aria-pressed="false">My songs</button>
+  <button name="mode" value="mine" aria-pressed="false">My albums</button>
+</form>
+<p id="status" role="status"></p>
+<ul id="list"></ul>
+<dialog id="auth">
+  <form method="dialog">
+    <p id="what"></p>
+    <input id="password" type="password" autocomplete="off" aria-label="Apple Account password" placeholder="Apple Account password">
+    <button value="send">Buy</button>
+    <button value="cancel" formnovalidate>Cancel</button>
+  </form>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+$('token').value = sessionStorage.getItem('token') ?? '';
+let latest = 0;
+
+async function api(path, data) {
+  sessionStorage.setItem('token', $('token').value);
+  const res = await fetch(path, {
+    method: data ? 'POST' : 'GET',
+    headers: { Authorization: 'Bearer ' + $('token').value },
+    body: data && JSON.stringify(data)
+  });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error);
+  return json;
+}
+
+function el(tag, text) {
+  const node = document.createElement(tag);
+  node.textContent = text ?? '';
+  return node;
+}
+
+function throbber(label) {
+  const spinner = el('span');
+  spinner.setAttribute('role', 'progressbar');
+  spinner.setAttribute('aria-label', label);
+  return spinner;
+}
+
+function button(label, action) {
+  const b = el('button', label);
+  b.onclick = async () => {
+    const spinner = throbber(label);
+    b.replaceWith(spinner);
+    $('status').textContent = '';
+    try {
+      const result = await action();
+      $('status').textContent = result.status;
+      spinner.replaceWith(result.next ?? b);
+    } catch (e) {
+      $('status').textContent = e.message;
+      spinner.replaceWith(b);
+    }
+  };
+  return b;
+}
+
+// Music gives no progress, so check the library until every song has a local file.
+async function downloadToMac(ids) {
+  for (const id of ids) await api('/download', { id });
+  for (let check = 0; check < 100; check++) {
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    const done = new Set((await api('/library')).filter(s => s.downloaded).map(s => s.id));
+    if (ids.every(id => done.has(id))) return true;
+  }
+  return false;
+}
+
+let artQueue = Promise.resolve();
+function cover(mode, r) {
+  const img = el('img'); img.alt = '';
+  if (mode === 'search' || mode === 'albums') { if (r.art) img.src = r.art; return img; }
+  const request = latest;
+  const load = () => artQueue = artQueue.then(async () => {
+    if (request !== latest) return;
+    const res = await fetch('/art?id=' + r.id, { headers: { Authorization: 'Bearer ' + $('token').value } });
+    if (res.ok) img.src = URL.createObjectURL(await res.blob());
+  }).catch(() => {});
+  new IntersectionObserver(([entry], observer) => {
+    if (entry.isIntersecting) { observer.disconnect(); load(); }
+  }).observe(img);
+  return img;
+}
+
+function askPassword(what) {
+  $('what').textContent = what;
+  $('password').value = '';
+  $('auth').returnValue = '';
+  $('auth').showModal();
+  return new Promise(resolve => $('auth').addEventListener('close', () => {
+    const password = $('auth').returnValue === 'send' ? $('password').value : '';
+    $('password').value = '';
+    resolve(password);
+  }, { once: true }));
+}
+
+function buyButton(mode, r, price) {
+  const b = el('button', 'Buy');
+  b.onclick = async () => {
+    const password = await askPassword('Buy "' + (r.name ?? r.album) + '" for ' + price + '?');
+    if (!password) return;
+    const spinner = throbber('Purchasing');
+    b.replaceWith(spinner);
+    $('status').textContent = mode === 'albums' ? 'Purchasing…' : 'Click the song price on the Mac.';
+    try {
+      const id = mode === 'albums' ? { albumId: r.albumId } : { trackId: r.trackId };
+      const result = await api('/buy', { ...id, expectedPrice: r.price, password });
+      $('status').textContent = result.status;
+      spinner.replaceWith(result.done ? el('span', 'Submitted') : b);
+    } catch (e) {
+      $('status').textContent = e.message;
+      spinner.replaceWith(b);
+    }
+  };
+  return b;
+}
+
+async function save(ids) {
+  const res = await fetch('/file?ids=' + ids.join(','), { headers: { Authorization: 'Bearer ' + $('token').value } });
+  if (!res.ok) throw new Error((await res.json()).error);
+  const link = el('a');
+  link.href = URL.createObjectURL(await res.blob());
+  link.download = decodeURIComponent(res.headers.get('Content-Disposition').split("''")[1]);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  return { status: '' };
+}
+
+function row(mode, r) {
+  const li = el('li'), info = el('div', r.name ?? r.album);
+  const price = r.price > 0 ? r.price + ' ' + r.currency : '';
+  info.append(el('small', [r.artist, r.count && r.count + ' owned', mode === 'search' || mode === 'albums' ? price : ''].filter(Boolean).join(', ')));
+  li.append(cover(mode, r), info);
+  if (mode === 'songs' || mode === 'mine') {
+    const ids = r.ids ?? [r.id];
+    const missing = r.missing ?? (r.downloaded ? [] : [r.id]);
+    const saveButton = () => button(ids.length > 1 ? 'Save zip' : 'Save', () => save(ids));
+    li.append(missing.length
+      ? button('Download to Mac', async () => await downloadToMac(missing)
+          ? { status: 'Downloaded to the Mac. Ready to save.', next: saveButton() }
+          : { status: 'Still downloading. Check the Mac.' })
+      : saveButton());
+  } else if (r.owned) {
+    li.append(el('span', 'Owned'));
+  } else if (price) {
+    li.append(buyButton(mode, r, price));
+  } else if (r.url?.startsWith('https:')) {
+    const a = el('a', 'View'); a.href = r.url; a.target = '_blank'; a.rel = 'noreferrer';
+    li.append(a);
+  }
+  return li;
+}
+
+function group(songs) {
+  const albums = new Map();
+  for (const s of songs.filter(s => s.album)) {
+    const k = s.albumArtist + '|' + s.album;
+    const a = albums.get(k) ?? { id: s.id, album: s.album, artist: s.albumArtist, count: 0, ids: [], missing: [] };
+    a.count++;
+    a.ids.push(s.id);
+    if (!s.downloaded) a.missing.push(s.id);
+    albums.set(k, a);
+  }
+  return [...albums.values()];
+}
+
+$('form').onsubmit = async event => {
+  event.preventDefault();
+  const mode = event.submitter?.value ?? document.querySelector('[aria-pressed=true]').value;
+  for (const b of document.querySelectorAll('[name=mode]')) b.setAttribute('aria-pressed', b.value === mode);
+  const request = ++latest;
+  $('list').replaceChildren();
+  const library = mode === 'songs' || mode === 'mine';
+  const q = $('q').value.trim();
+  if (!library && !q) return $('status').textContent = 'Type something to search for.';
+  $('status').textContent = 'Loading…';
+  try {
+    let results = await api(library ? '/library' : '/' + mode + '?q=' + encodeURIComponent(q));
+    if (library) {
+      if (mode === 'mine') results = group(results);
+      results = results.filter(r => [r.name, r.album, r.artist].join(' ').toLowerCase().includes(q.toLowerCase()));
+    }
+    if (request !== latest) return;
+    $('list').replaceChildren(...results.map(r => row(mode, r)));
+    $('status').textContent = results.length ? '' : 'Nothing found.';
+  } catch (e) {
+    if (request === latest) $('status').textContent = e.message;
+  }
+};
+</script>
+</html>

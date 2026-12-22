@@ -89,7 +89,7 @@ async function buy({ trackId, albumId, expectedPrice, password }) {
     if (buying) throw fail(429, 'A purchase is already in progress');
     buying = true;
     try {
-        if (ALLOW_PURCHASE === '1') await tidy(music.showLibraryAlbums); // leave any old Store page first
+        if (ALLOW_PURCHASE === '1') await tidy(music.resetMusic); // leave any old Store page first
         await music.openStore(item.url);
         if (ALLOW_PURCHASE !== '1') return { status: 'opened', item };
         const label = new Intl.NumberFormat('en-US', { style: 'currency', currency: r.currency }).format(item.price);
@@ -101,7 +101,7 @@ async function buy({ trackId, albumId, expectedPrice, password }) {
         const result = await music.finishPurchase(item.name, password);
         if (result.done) {
             await tidy(() => music.closeStoreTabs(item.url));
-            await tidy(music.showLibraryAlbums);
+            await tidy(music.resetMusic);
         }
         return { ...result, item };
     } finally {

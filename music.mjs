@@ -185,7 +185,19 @@ export const finishPurchase = (name, password) => withScreen(async look => {
     return { done: false, status: 'Could not finish. Check the Mac and your purchases before retrying.' };
 });
 
-export const showLibraryAlbums = () => withScreen(look => look('library'));
+// Leaves Music on Albums with its window closed, so the next store link starts clean.
+export async function resetMusic() {
+    await withScreen(look => look('library'));
+    await run(`
+tell application "System Events" to tell process "Music"
+    repeat with w in (get windows)
+        try
+            click (first button of w whose subrole is "AXCloseButton")
+        end try
+    end repeat
+end tell`);
+    await sleep(1000);
+}
 
 export async function closeStoreTabs(url) {
     const album = new URL(url).pathname.split('/').pop(); // the album's numeric id
